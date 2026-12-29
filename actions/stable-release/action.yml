@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: MIT
+name: Stable release
+description: >-
+  Promote the newest proven main build to a stable semver GitHub Release
+  marked Latest, with grouped notes and provenance, or prune old
+  development prereleases. See README.md next to this file.
+inputs:
+  command:
+    description: "release (cut a stable release) or prune (delete old development prereleases)"
+    required: false
+    default: release
+  args:
+    description: >-
+      Arguments for stable_release.py, one per line (for example
+      --name=Refiner). Blank lines are ignored.
+    required: false
+    default: ""
+  token:
+    description: Token with contents:write on the repository (releases and tags).
+    required: true
+  dry-run:
+    description: "true: report what would happen and change nothing."
+    required: false
+    default: "false"
+  sha:
+    description: Release this commit instead of the automatic choice (its checks must still pass).
+    required: false
+    default: ""
+  tag:
+    description: Tag to use instead of the computed one.
+    required: false
+    default: ""
+  highlights:
+    description: Optional Markdown for the Highlights section.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Run stable_release.py
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        SR_COMMAND: ${{ inputs.command }}
+        SR_ARGS: ${{ inputs.args }}
+        SR_DRY_RUN: ${{ inputs.dry-run }}
+        SR_SHA: ${{ inputs.sha }}
+        SR_TAG: ${{ inputs.tag }}
+        SR_HIGHLIGHTS: ${{ inputs.highlights }}
+      run: |
+        set -euo pipefail
+        for tool in gh python3; do
+          if ! command -v "${tool}" >/dev/null 2>&1; then
+            echo "::error::${tool} is required on the runner"
+            exit 1
+          fi
+        done
+        case "${SR_COMMAND}" in
+          release|prune) ;;
+          *) echo "::error::command must be release or prune, not '${SR_COMMAND}'"; exit 1 ;;
+        esac
+        args=()
+        while IFS= read -r line; do
+          line="${line#"${line%%[![:space:]]*}"}"
+          line="${line%"${line##*[![:space:]]}"}"
+          if [[ -n "${line}" ]]; then
+            args+=("${line}")
+          fi
+        done <<< "${SR_ARGS}"
+        if [[ "${SR_DRY_RUN}" == "true" ]]; then
+          args+=(--dry-run)
+        fi
+        if [[ "${SR_COMMAND}" == "release" ]]; then
+          if [[ -n "${SR_SHA}" ]]; then
+            args+=("--sha=${SR_SHA}")
+          fi
+          if [[ -n "${SR_TAG}" ]]; then
+            args+=("--tag=${SR_TAG}")
+          fi
+          if [[ -n "${SR_HIGHLIGHTS}" ]]; then
+            highlights="$(mktemp "${RUNNER_TEMP:-/tmp}/highlights.XXXXXX")"
+            printf '%s\n' "${SR_HIGHLIGHTS}" > "${highlights}"
+            args+=("--highlights-file=${highlights}")
+          fi
+        fi
+        python3 "${GITHUB_ACTION_PATH}/stable_release.py" "${SR_COMMAND}" "${args[@]}"
