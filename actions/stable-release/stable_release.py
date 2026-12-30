@@ -41,6 +41,9 @@ from pathlib import Path
 PINNED_RE = re.compile(r"(^|\n)[ \t]*keep: pinned[ \t]*\r?(\n|$)")
 STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 BAD_CONCLUSIONS = {"failure", "timed_out", "startup_failure", "action_required"}
+# Conclusions that carry no verdict on the code; a newer run ending this way
+# does not replace an older result.
+NO_VERDICT_CONCLUSIONS = {"cancelled", "skipped", "stale"}
 # Internal host names and addresses never belong in public release notes.
 DEFAULT_REDACT = [
     r"\b(?:qc|sm)\d{2}\b",
@@ -169,13 +172,24 @@ class Candidate:
 
 
 def evaluate_checks(repo: str, cand: Candidate, required: list[str], tolerated: list[str]) -> None:
-    runs = api_paged(f"repos/{repo}/commits/{cand.sha}/check-runs?filter=latest")
-    latest: dict[str, dict] = {}
+    # Every run of every check on the commit, not only the newest: a later
+    # run that was cancelled or skipped (a superseded tag build, a queue
+    # cleared to make room) says nothing about the code and must not hide an
+    # earlier result. Per check name, the newest workflow run that finished
+    # it with a verdict decides; matrix legs sharing a name in that run must
+    # all pass.
+    runs = api_paged(f"repos/{repo}/commits/{cand.sha}/check-runs?filter=all")
+    by_name: dict[str, dict] = {}
     for run in runs:
-        name = run.get("name", "")
-        prev = latest.get(name)
-        if prev is None or (run.get("started_at") or "") > (prev.get("started_at") or ""):
-            latest[name] = run
+        if run.get("status") != "completed" or run.get("conclusion") in NO_VERDICT_CONCLUSIONS:
+            continue
+        suite = (run.get("check_suite") or {}).get("id")
+        by_name.setdefault(run.get("name", ""), {}).setdefault(suite, []).append(run)
+    latest: dict[str, dict] = {}
+    for name, suites in by_name.items():
+        legs = max(suites.values(), key=lambda rs: max((r.get("started_at") or "") for r in rs))
+        bad = [r for r in legs if r.get("conclusion") != "success"]
+        latest[name] = bad[0] if bad else legs[0]
     if not latest:
         cand.reasons.append("no check runs")
         return
