@@ -296,6 +296,22 @@ def parse_generated(body: str, repo: str) -> list[dict]:
     return prs
 
 
+def merged_prs_until(repo: str, branch: str, until: dt.datetime) -> list[dict]:
+    """Pull requests merged into ``branch`` no later than ``until``, newest
+    first (the order GitHub's generated notes use)."""
+    pulls = api_paged(f"repos/{repo}/pulls?state=closed&base={branch}&sort=created&direction=desc", limit=2000)
+    prs = []
+    for p in pulls:
+        merged = p.get("merged_at")
+        if not merged or parse_time(merged) > until:
+            continue
+        prs.append({"title": p["title"], "number": p["number"], "author": p["user"]["login"], "merged": parse_time(merged)})
+    prs.sort(key=lambda p: p["merged"], reverse=True)
+    for p in prs:
+        del p["merged"]
+    return prs
+
+
 def group_prs(prs: list[dict]) -> "OrderedDict[str, list[dict]]":
     by_section: dict[str, list[dict]] = {}
     by_area: dict[str, list[dict]] = {}
@@ -553,14 +569,21 @@ def cmd_release(args) -> int:
         soak_note += " Non-blocking checks that did not pass (publishing steps, not tests): " + ", ".join(f"`{t}`" for t in chosen.tolerated) + "."
         soak_note = soak_note.replace(", with no failed checks.", ", with no failed tests.")
 
-    gen = api(
-        f"repos/{repo}/releases/generate-notes",
-        "-X", "POST",
-        "-f", f"tag_name={tag}",
-        "-f", f"target_commitish={getattr(chosen, 'tag_sha', chosen.sha)}",
-        *(["-f", f"previous_tag_name={prev_tag}"] if prev_tag else []),
-    )
-    prs = parse_generated(gen.get("body", ""), repo)
+    if prev_tag:
+        gen = api(
+            f"repos/{repo}/releases/generate-notes",
+            "-X", "POST",
+            "-f", f"tag_name={tag}",
+            "-f", f"target_commitish={getattr(chosen, 'tag_sha', chosen.sha)}",
+            "-f", f"previous_tag_name={prev_tag}",
+        )
+        prs = parse_generated(gen.get("body", ""), repo)
+    else:
+        # Without previous_tag_name GitHub starts from its own idea of the
+        # last release, which may be a development prerelease of this same
+        # commit (an empty range). A first stable release covers everything
+        # merged into the branch up to the chosen commit.
+        prs = merged_prs_until(repo, args.branch, chosen.date)
 
     with tempfile.TemporaryDirectory(prefix="stable-release-") as tmp:
         tmpdir = Path(tmp)
